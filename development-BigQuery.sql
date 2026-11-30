@@ -261,13 +261,17 @@ CLUSTER BY cik;
 
 
 
-CREATE OR REPLACE PROCEDURE raw.insert_dimFiling()
+CREATE OR REPLACE PROCEDURE raw.insert_dimFiling(
+  source_link STRING
+)
 BEGIN
+  DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+  
   CREATE OR REPLACE EXTERNAL TABLE raw.ext_dimFiling
   WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
   OPTIONS(
   format = "DELTA_LAKE",
-  uris = ["gs://project-dev-storage/silver/company_forms/2026-10-31"]
+  uris = (source_uris)
   );
 
   CREATE OR REPLACE TEMPORARY TABLE temp_company_forms AS 
@@ -337,19 +341,114 @@ SELECT * FROM raw.dimFiling
 SELECT COUNT(*) FROM raw.dimFiling 
 
 
-SELECT * FROM raw.ext_dimFiling
-
-
-SELECT cik, accession_number, form_type, primary_document, is_xbrl, is_inlinexbrl, is_amendment, valid_from_date, valid_to_date, is_current, COUNT(*) 
-FROM raw.dimFiling
-GROUP BY cik, accession_number, form_type, primary_document, is_xbrl, is_inlinexbrl, is_amendment, valid_from_date, valid_to_date, is_current
-HAVING COUNT(*) > 1
 
 
 
-SELECT cik, accession_number, COUNT(*) FROM raw.dimFiling
-GROUP BY cik, accession_number
-HAVING COUNT(*) > 1
+############## DIM_FINANCIAL_METRIC
+CREATE OR REPLACE TABLE raw.dimFinancial_metric(
+  DWHIdFinancialMetric INT64 GENERATED ALWAYS AS IDENTITY(START WITH 1 INCREMENT BY 1),
+  created_at TIMESTAMP,
+  taxonomy STRING,
+  fact_name STRING,
+  fact_label STRING,
+  fact_description STRING,
+  valid_from_date DATE,
+  valid_to_date DATE,
+  is_current BOOL
+)
+
+/*
+
+...
+TO BE DONE
+...
+
+*/
+
+
+############## DIM_UNIT
+CREATE OR REPLACE TABLE raw.dimUnit (
+  DWHIdUnit INT64 GENERATED ALWAYS AS IDENTITY (START WITH 1 INCREMENT BY 1),
+  unit_name STRING,
+  unit_category STRING
+)
+
+;
+
+CREATE OR REPLACE PROCEDURE raw.insert_dimUnit()
+BEGIN
+  CREATE OR REPLACE EXTERNAL TABLE raw.dimUnit_ext
+  WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
+  OPTIONS(
+    format = 'DELTA_LAKE',
+    uris = ["gs://project-dev-storage/silver/company_facts/2026-11-17"]
+  );
+
+  CREATE OR REPLACE TEMPORARY TABLE tmp_dimUnit AS 
+  SELECT DISTINCT unit_name, CASE
+          WHEN unit_name = 'USD' THEN 'Monetary'
+          WHEN unit_name = 'USD/shares' THEN 'PerShare'
+          WHEN unit_name = 'shares' THEN 'Shares'
+          WHEN unit_name = 'pure' THEN 'Dimensionless'
+          WHEN unit_name IN ('instrument', 'segment') THEN 'Count'
+          ELSE 'Other' END unit_category
+          FROM raw.dimUnit_ext;
+
+  TRUNCATE TABLE raw.dimUnit;
+
+  INSERT INTO raw.dimUnit (unit_name, unit_category)
+  SELECT unit_name, unit_category FROM tmp_dimUnit;
+
+
+END;
+
+CALL raw.insert_dimUnit();
+
+
+
+############ DIM_DATE
+
+
+CREATE TABLE raw.dimDate(
+  DWHIdDate INT64 GENERATED ALWAYS AS IDENTITY(START WITH 0 INCREMENT BY 1),
+  DataDate DATE,
+  year INT64,
+  quarter INT64,
+  month INT64,
+  day INT64,
+  day_of_week INT64,
+  is_weekend BOOL
+)
+
+
+
+SELECT
+DataDate, 
+EXTRACT(YEAR FROM DataDate) year,
+EXTRACT(QUARTER FROM DataDate) quarter,
+EXTRACT(MONTH FROM DataDate) month,
+EXTRACT(DAY FROM DataDate) day,
+EXTRACT(DAYOFWEEK FROM DataDate) day_of_week
+FROM UNNEST (
+  GENERATE_DATE_ARRAY(
+  DATE '2025-01-01',
+  CURRENT_DATE()
+  ) 
+) DataDate
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
