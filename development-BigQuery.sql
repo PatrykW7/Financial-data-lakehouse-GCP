@@ -61,14 +61,16 @@ BEGIN
     --- INSERT COMPLETELY NEW ROWS
     SELECT src_null.*, CAST(NULL AS INT64) AS merge_key, 'INSERT' AS action FROM tmp_company_facts src_null
     LEFT JOIN raw.dimCompany tgt ON src_null.cik = tgt.cik AND tgt.is_current = True
-    WHERE tgt.cik IS NULL OR tgt.company_name <> src_null.company_name
+    WHERE tgt.cik IS NULL OR 
+    tgt.company_name IS DISTINCT FROM src_null.company_name
 
     UNION ALL
 
     --- UPDATES RECORDS THAT CHANGED IN SOURCE 
     SELECT src.*, src.cik AS merge_key, 'UPDATE' AS action FROM tmp_company_facts src
     JOIN raw.dimCompany tgt ON src.cik = tgt.cik
-    WHERE tgt.is_current = True AND tgt.company_name <> src.company_name
+    WHERE tgt.is_current = True AND 
+    tgt.company_name IS DISTINCT FROM src.company_name
 
     UNION ALL
     
@@ -173,7 +175,11 @@ BEGIN
     -- INSERT NEW ROWS
     SELECT src.*, CAST(NULL AS INT64) AS merge_key, 'INSERT' AS action FROM tmp_company_tickers src
     LEFT JOIN `gcp-pde-498614.raw.dimTicker` tgt ON src.cik = tgt.cik AND tgt.is_current = True 
-    WHERE tgt.cik IS NULL OR (src.ticker <> tgt.ticker OR src.exchange <> tgt.exchange)
+    WHERE tgt.cik IS NULL OR 
+    (
+    src.ticker IS DISTINCT FROM tgt.ticker OR 
+    src.exchange IS DISTINCT FROM tgt.exchange
+    )
 
     UNION ALL
 
@@ -286,12 +292,11 @@ SELECT src.*, NULL AS merge_key, 'INSERT' AS action FROM temp_company_forms src
 LEFT JOIN raw.dimFiling tgt ON (src.cik = tgt.cik AND src.accessionNumber = tgt.accession_number) AND tgt.is_current = True
 WHERE tgt.cik IS NULL OR 
 (
-      src.accessionNumber <> tgt.accession_number OR 
-      src.form <> tgt.form_type OR 
-      src.primaryDocument <> tgt.primary_document OR
-      src.isXBRL <> tgt.is_xbrl OR 
-      src.isInlineXBRL <> tgt.is_inlinexbrl OR
-      src.is_amendment <> tgt.is_amendment
+      src.form IS DISTINCT FROM tgt.form_type OR 
+      src.primaryDocument IS DISTINCT FROM tgt.primary_document OR
+      src.isXBRL IS DISTINCT FROM tgt.is_xbrl OR 
+      src.isInlineXBRL IS DISTINCT FROM tgt.is_inlinexbrl OR
+      src.is_amendment IS DISTINCT FROM tgt.is_amendment
     )
 
 UNION ALL
@@ -357,13 +362,77 @@ CREATE OR REPLACE TABLE raw.dimFinancial_metric(
   is_current BOOL
 )
 
-/*
 
-...
-TO BE DONE
-...
 
-*/
+CREATE OR REPLACE PROCEDURE raw.insert_dimFinancial_metric()
+BEGIN
+
+CREATE OR REPLACE EXTERNAL TABLE raw.dimFinancial_metric_ext
+WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
+OPTIONS(
+  FORMAT = "DELTA_LAKE",
+  URIS = ["gs://project-dev-storage/silver/company_facts/2026-12-07"]
+);
+
+
+CREATE OR REPLACE TEMPORARY TABLE temp_dimFinancial_metric AS 
+SELECT DISTINCT CURRENT_TIMESTAMP() created_at, 'us-gaap' AS taxonomy,  fact_name, fact_label, fact_description, CURRENT_DATE valid_from_date, DATE(9999,12,31) valid_to_date, True is_current
+FROM raw.dimFinancial_metric_ext;
+ 
+
+MERGE INTO raw.dimFinancial_metric tgt
+USING (
+  -- NEW ROWS
+  SELECT src.*, CAST(NULL AS STRING) AS merge_key, 'INSERT' AS action 
+  FROM temp_dimFinancial_metric src
+  LEFT JOIN raw.dimFinancial_metric tgt ON (src.taxonomy = tgt.taxonomy AND src.fact_name = tgt.fact_name) AND tgt.is_current = True
+  WHERE tgt.fact_name IS NULL OR
+  (
+    src.fact_label IS DISTINCT FROM tgt.fact_label OR 
+    src.fact_description IS DISTINCT FROM tgt.fact_description
+  )
+
+  UNION ALL
+
+  SELECT src.*, CONCAT(src.taxonomy, '|', src.fact_name) AS merge_key, 'UPDATE' AS action FROM temp_dimFinancial_metric src
+  JOIN raw.dimFinancial_metric tgt ON (src.taxonomy = tgt.taxonomy AND src.fact_name = tgt.fact_name)
+  WHERE tgt.is_current = True AND 
+  (
+    src.fact_label IS DISTINCT FROM tgt.fact_label OR 
+    src.fact_description IS DISTINCT FROM tgt.fact_description
+  )
+
+  UNION ALL
+
+  SELECT tgt.created_at, tgt.taxonomy, tgt.fact_name, tgt.fact_label, tgt.fact_description, tgt.valid_from_date, tgt.valid_to_date, tgt.is_current, CONCAT(tgt.taxonomy, '|', tgt.fact_name) AS merge_key, 'DELETE' AS action
+  FROM raw.dimFinancial_metric tgt
+  LEFT JOIN temp_dimFinancial_metric src ON (tgt.taxonomy = src.taxonomy AND tgt.fact_name = src.fact_name)
+  WHERE src.fact_name IS NULL AND tgt.is_current = True
+  
+
+) src ON CONCAT(tgt.taxonomy, '|', tgt.fact_name) = src.merge_key AND tgt.is_current = True
+
+
+  WHEN MATCHED AND src.action IN ('UPDATE', 'DELETE') THEN
+  UPDATE SET
+    tgt.valid_to_date = CURRENT_DATE(),
+    tgt.is_current = False
+
+  
+  WHEN NOT MATCHED THEN INSERT (created_at, taxonomy, fact_name, fact_label, fact_description, valid_from_date, valid_to_date, is_current)
+  VALUES (src.created_at, src.taxonomy, src.fact_name, src.fact_label, src.fact_description, src.valid_from_date, src.valid_to_date, src.is_current);
+
+END;
+
+
+CALL raw.insert_dimFinancial_metric();
+
+SELECT * FROM temp_dimFinancial_metric
+
+SELECT * FROM raw.dimFinancial_metric_ext
+
+
+SELECT * FROM raw.dimFinancial_metric ORDER BY 1 ASC
 
 
 ############## DIM_UNIT
@@ -381,7 +450,7 @@ BEGIN
   WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
   OPTIONS(
     format = 'DELTA_LAKE',
-    uris = ["gs://project-dev-storage/silver/company_facts/2026-11-17"]
+    uris = ["gs://project-dev-storage/silver/company_facts/2026-12-07"]
   );
 
   CREATE OR REPLACE TEMPORARY TABLE tmp_dimUnit AS 
@@ -407,10 +476,11 @@ CALL raw.insert_dimUnit();
 
 
 ############ DIM_DATE
+### 
 
 
-CREATE TABLE raw.dimDate(
-  DWHIdDate INT64 GENERATED ALWAYS AS IDENTITY(START WITH 0 INCREMENT BY 1),
+CREATE OR REPLACE TABLE raw.dimDate(
+  DWHIdDate INT64,
   DataDate DATE,
   year INT64,
   quarter INT64,
@@ -423,26 +493,63 @@ CREATE TABLE raw.dimDate(
 
 
 SELECT
+CAST(FORMAT_DATE('%Y%m%d', DataDate) AS INT64) AS DWHDataDate,
 DataDate, 
 EXTRACT(YEAR FROM DataDate) year,
 EXTRACT(QUARTER FROM DataDate) quarter,
 EXTRACT(MONTH FROM DataDate) month,
 EXTRACT(DAY FROM DataDate) day,
-EXTRACT(DAYOFWEEK FROM DataDate) day_of_week
+CASE WHEN
+  EXTRACT(DAYOFWEEK FROM DataDate) > 5 THEN True
+  ELSE False
+  END AS day_of_week
 FROM UNNEST (
   GENERATE_DATE_ARRAY(
   DATE '2025-01-01',
   CURRENT_DATE()
   ) 
 ) DataDate
+ORDER BY 1 ASC
 
 
 
 
+CREATE OR REPLACE PROCEDURE raw.insert_dimDate()
+BEGIN
+TRUNCATE TABLE raw.dimDate;
+
+INSERT INTO raw.dimDate
+SELECT
+CAST(FORMAT_DATE('%Y%m%d', DataDate) AS INT64) AS DWHDataDate,
+DataDate, 
+EXTRACT(YEAR FROM DataDate) year,
+EXTRACT(QUARTER FROM DataDate) quarter,
+EXTRACT(MONTH FROM DataDate) month,
+EXTRACT(DAY FROM DataDate) day,
+EXTRACT(DAYOFWEEK FROM DataDate) day_of_week,
+CASE WHEN
+  EXTRACT(DAYOFWEEK FROM DataDate) > 5 THEN True
+  ELSE False
+  END AS is_weekend
+FROM UNNEST (
+  GENERATE_DATE_ARRAY(
+  DATE '2025-01-01',
+  CURRENT_DATE()
+  ) 
+) DataDate
+ORDER BY 1 ASC
+;
+
+
+END;
 
 
 
+CALL raw.insert_dimDate()
 
+
+SELECT * FROM raw.dimDate
+ORDER BY 1 ASC
 
 
 
