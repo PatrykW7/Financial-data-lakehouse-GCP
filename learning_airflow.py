@@ -73,7 +73,7 @@ dataproc_secret_uri = response.payload.data.decode("UTF-8")
 
 
 @dag(
-    dag_id = 'first_dag',
+    dag_id = 'first_dag_new',
     start_date = pendulum.datetime(2026, 10, 3, tz = "Europe/Warsaw"),
     schedule = None,
     catchup = False
@@ -160,64 +160,68 @@ def airflow_learning():
     ingest_a_vantage = ingest_alpha_vantage(tickers_list, processing_date)
 
 
-    process = DataprocCreateBatchOperator(
-        task_id = "process",
-        project_id = project_id,
-        region = dataproc_region,
-        gcp_conn_id = "google_cloud_default",
-        batch = {
-            "pyspark_batch": {
-                "main_python_file_uri" : "gs://project-dev-storage/jobs/dataproc_learning.py",
+    def create_process(source: str, batch_id: str):
+        return DataprocCreateBatchOperator(
+            task_id = f"process_{source}",
+            project_id = project_id,
+            region = dataproc_region,
+            gcp_conn_id = "google_cloud_default",
+            batch = {
+                "pyspark_batch": {
+                    "main_python_file_uri" : "gs://project-dev-storage/jobs/dataproc_learning.py",
 
-                "args": [
-                    "--processing-date", "{{ ds }}"
-                ],
-            },
-
-            "environment_config": {
-                "execution_config": {
-                    "service_account": dataproc_acc,
+                    "args": [
+                        "--processing-date", "{{ ds }}",
+                        "--source", source
+                    ],
                 },
-            },
 
-
-            
-            "runtime_config": {
-                "version": "3.0",
-                "properties": {
-                    "spark.sql.extensions":
-                       "io.delta.sql.DeltaSparkSessionExtension",          
-                    "spark.sql.catalog.spark_catalog":
-                        "org.apache.spark.sql.delta.catalog.DeltaCatalog",
-                    "spark.driver.cores": "4",
-                    "spark.executor.cores": "4",
-                    "spark.executor.instances": "1",
-                    "spark.dynamicAllocation.enabled": "false"
+                "environment_config": {
+                    "execution_config": {
+                        "service_account": dataproc_acc,
+                    },
                 },
 
 
+                
+                "runtime_config": {
+                    "version": "3.0",
+                    "properties": {
+                        "spark.sql.extensions":
+                        "io.delta.sql.DeltaSparkSessionExtension",          
+                        "spark.sql.catalog.spark_catalog":
+                            "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+                        "spark.driver.cores": "4",
+                        "spark.executor.cores": "4",
+                        "spark.executor.instances": "1",
+                        "spark.dynamicAllocation.enabled": "false"
+                    },
+
+
+                },
+
             },
 
-        },
+            batch_id = batch_id,
+        )
 
-        batch_id = "test-dataproc-new209",
-    )
+    process_alpha_vantage = create_process("alpha_vantage", "test-dataproc-new220")
+
+    process_company_forms = create_process("company_forms", "test-dataproc-new221")
+
+    process_company_facts = create_process("company_facts", "test-dataproc-new222")
 
     end = EmptyOperator(
         task_id = "end"
     )
 
  
-    start >> tickers_list
-    start >> ingest_c_forms
-    start >> ingest_c_facts
+    start >> [tickers_list, ingest_c_forms, ingest_c_facts]
 
-    ingest_a_vantage >> process
-    ingest_c_forms >> process
-    ingest_c_facts >> process
-  
+    ingest_a_vantage >> process_alpha_vantage >> end
 
-  
-    process >> end
+    ingest_c_forms >> process_company_forms >> end
 
+    ingest_c_facts >> process_company_facts >> end
+    
 dag = airflow_learning()
