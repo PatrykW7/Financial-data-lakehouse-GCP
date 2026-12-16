@@ -22,6 +22,15 @@ parser.add_argument(
     required=True,
 )
 
+parser.add_argument(
+    "--source",
+    required=True,
+    choices=[
+        "alpha_vantage",
+        "company_forms",
+        "company_facts"
+    ]
+)
 
 def check_processing_date(val: str) -> str:
     try:
@@ -33,6 +42,7 @@ def check_processing_date(val: str) -> str:
 
 args = parser.parse_args()
 processing_date_to_check = args.processing_date
+source = args.source
 
 processing_date = check_processing_date(processing_date_to_check)
 
@@ -373,9 +383,9 @@ def transform_company_facts_processing(
     ) -> DataFrame:
 
     
-    df_company_facts = (df.select("cik", "entityName", F.explode("facts.`us-gaap`").alias("fact_name", "fact_details")).select("cik","entityName","fact_name",
-                F.explode("fact_details.units").alias("unit_name","unit_values")).select("cik","entityName", "fact_name","unit_name",F.explode("unit_values").alias("fact_value"))
-                .select("cik","entityName", "fact_name","unit_name", "fact_value.start", "fact_value.end", "fact_value.val", "fact_value.accn", "fact_value.fy", "fact_value.fp", "fact_value.form", "fact_value.filed", "fact_value.frame"))
+    df_company_facts = (df.select("cik", "entityName", F.explode("facts.`us-gaap`").alias("fact_name", "fact_details")).select("cik","entityName","fact_name", F.col("fact_details.label").alias("fact_label"), F.col("fact_details.description").alias("fact_description"),
+                F.explode("fact_details.units").alias("unit_name","unit_values")).select("cik","entityName", "fact_name", "fact_label", "fact_description", "unit_name",F.explode("unit_values").alias("fact_value"))
+                .select("cik","entityName", "fact_name", "fact_label", "fact_description", "unit_name", "fact_value.start", "fact_value.end", "fact_value.val", "fact_value.accn", "fact_value.fy", "fact_value.fp", "fact_value.form", "fact_value.filed", "fact_value.frame"))
 
     return df_company_facts
 
@@ -391,6 +401,8 @@ def valid_data_company_facts(
         F.col("cik").isNull() |
         F.col("entityName").isNull() |
         F.col("fact_name").isNull() |
+        F.col("fact_label").isNull() |
+        F.col("fact_description").isNull() |
         F.col("unit_name").isNull() |
         #F.col("start").isNull() |
         F.col("end").isNull() |
@@ -442,8 +454,7 @@ def valid_data_company_facts(
                                         F.col("filed").isNull(), "filed IS NULL"
                                 )
     )                       
-
-    
+   
     return df_valid, df_invalid
 
 
@@ -460,6 +471,7 @@ def write_company_facts_processing(
     df.write\
             .format("delta")\
             .mode("overwrite")\
+            .option("overwriteSchema", "true") \
             .save(silver_path)
     
 
@@ -493,28 +505,42 @@ def company_facts_processing(
 
 
 def main():
+    BUCKET_NAME = "project-dev-storage"
 
+    bronze_path = (
+        f"gs://{BUCKET_NAME}/bronze/{source}/{processing_date}/"
+    )
+
+    silver_path = (
+        f"gs://{BUCKET_NAME}/silver/{source}/{processing_date}/"
+    )
+
+    spark = (
+        SparkSession.builder
+        .appName(f"process_{source}")
+        .getOrCreate()
+    )
+
+    try:
+
+        if source == "alpha_vantage":
+            alpha_vantage_processing(spark, bronze_path, silver_path)
+
+        elif source == "company_forms":
+            company_forms_process(spark, bronze_path, silver_path)
+
+        elif source == "company_facts":
+            company_facts_processing(spark, bronze_path, silver_path)
+    finally:
+            spark.stop()
+    '''
     PROJECT_ID = "gcp-pde-498614"
     BUCKET_NAME = "project-dev-storage"
 
-
-    
-    #processing_date = "2026-10-11"
-
-    print("PROCESSING DATE:", processing_date)
-    
-    #print("BUCKET_NAME:", BUCKET_NAME)
-
-    '''
-    bronze_path = (
-        f"gs://{BUCKET_NAME}/bronze/alpha_vantage/{processing_date}/"
-    )
-    '''
-    
-    #print("bronze_path:", bronze_path)
-
+    print("PROCESSING DATE:", processing_date) 
 
     try:
+        
         print("START DATAPROC LEARNING")
 
         spark = (
@@ -524,11 +550,8 @@ def main():
 
             )
 
-
         print("ALPHA SILVER:",f"gs://project-dev-storage/silver/alpha_vantage/{processing_date}/"
-)
-
-        
+)    
      
         alpha_vantage_processing(
             spark, 
@@ -536,7 +559,6 @@ def main():
             f"gs://project-dev-storage/silver/alpha_vantage/{processing_date}/"
             )
         
-
         print(
             "FORMS SILVER:",
             f"gs://project-dev-storage/silver/company_forms/{processing_date}/"
@@ -550,7 +572,6 @@ def main():
 
         )
 
-
         print(
             "FACTS SILVER:",
             f"gs://project-dev-storage/silver/company_facts/{processing_date}/"
@@ -562,31 +583,15 @@ def main():
             f"gs://project-dev-storage/bronze/company_facts/{processing_date}/",
             f"gs://project-dev-storage/silver/company_facts/{processing_date}/"
         )
-
-
-        
-        '''
-        data = [
-            ('Apple', 1),
-            ('NVIDIA', 2),
-            ('Microsoft', 3)
-        ]
-
-
-        df = spark.createDataFrame(
-            data, ["company", "value"]
-        )
-
-
-    
-
-        '''
+     
         print("Spark version:", spark.version)
         print("=== END DATAPROC LEARNING ===")
 
-
     finally:
         spark.stop()
+
+    '''
+    
 
 
 if __name__ == "__main__":
