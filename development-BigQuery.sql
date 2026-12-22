@@ -91,18 +91,10 @@ BEGIN
   AS 'Source table is empty';
 
 
-  # TEST 2 EMPTY cik
-
+  # TEST 2 Empty cik
   SET invalid_rows = (
     SELECT COUNT(*) FROM tmp_company_facts WHERE cik IS NULL
   );
-
-
-  # TEST 3 UNIQUE cik
-
-  SELECT cik, COUNT(cik) FROM tmp_company_facts
-  GROUP BY cik
-  HAVING COUNT(cik) > 1
 
   CALL `raw.insert_monitoring`(
   execution_timestamp,
@@ -114,6 +106,25 @@ BEGIN
 
   ASSERT invalid_rows = 0
   AS 'cik number is empty';
+
+
+  #Test 3 Duplicate cik
+  SET invalid_rows = (
+    SELECT COUNT(cik) - COUNT(DISTINCT cik) FROM tmp_company_facts
+  );
+ 
+  
+  CALL `raw.insert_monitoring`(
+  execution_timestamp,
+  'dimCompany',
+  'duplicates',
+  invalid_rows,
+  'duplicated cik in table'
+  );
+
+  ASSERT invalid_rows = 0
+  AS 'duplicated cik in table';
+
 
   # UPSERT
   MERGE INTO raw.dimCompany tgt USING (
@@ -187,6 +198,9 @@ CREATE OR REPLACE PROCEDURE raw.insert_dimTicker(
 )
 BEGIN
   DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+  DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+  DECLARE invalid_rows INT64;
+  
 # BIGLAKE TABLE
   CREATE OR REPLACE EXTERNAL TABLE 
   `gcp-pde-498614.raw.ext_company_tickers`
@@ -200,6 +214,62 @@ BEGIN
   CREATE OR REPLACE TEMPORARY TABLE tmp_company_tickers AS
   SELECT DISTINCT CURRENT_TIMESTAMP AS created_at, CAST(cik AS INT64) AS cik, ticker, exchange, CURRENT_DATE() AS valid_from_date, DATE(9999,12,31) AS valid_to_date, True AS is_current
   FROM `gcp-pde-498614.raw.ext_company_tickers`;
+
+  ### MONITORING FOR dimTicker
+
+  #Test 1 Empty source
+  SET invalid_rows = (
+  SELECT IF(COUNT(*) = 0, 1, 0) AS ivalid_rows FROM tmp_company_tickers
+  );
+
+  CALL raw.insert_monitoring(
+    execution_timestamp,
+    'dimTicker',
+    'is_source_empty',
+    invalid_rows,
+    'Source table is empty'
+  );
+
+  
+  ASSERT invalid_rows = 0 
+  AS 'Source table is empty';
+  
+
+  #Test 2 Empty CIK 
+  SET invalid_rows = (
+    SELECT COUNT(*) FROM tmp_company_tickers 
+    WHERE cik IS NULL
+  );
+
+
+  CALL `raw.insert_monitoring`(
+  execution_timestamp,
+  'dimTicker',
+  'is_cik_empty',
+  invalid_rows,
+  'cik number is empty'
+  );
+
+  ASSERT invalid_rows = 0
+  AS 'cik number is empty';
+
+
+  #Test 3 Duplicate cik
+  SET invalid_rows = (
+    SELECT COUNT(cik) - COUNT(DISTINCT cik) FROM tmp_company_facts
+  );
+  
+
+  CALL `raw.insert_monitoring`(
+  execution_timestamp,
+  'dimTicker',
+  'duplicates',
+  invalid_rows,
+  'duplicated cik in table'
+  );
+
+  ASSERT invalid_rows = 0
+  AS 'duplicated cik in table';
 
 
   MERGE INTO `gcp-pde-498614.raw.dimTicker` tgt
@@ -285,6 +355,8 @@ CREATE OR REPLACE PROCEDURE raw.insert_dimFiling(
 )
 BEGIN
   DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+  DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+  DECLARE invalid_rows INT64;
   
   CREATE OR REPLACE EXTERNAL TABLE raw.ext_dimFiling
   WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
@@ -296,6 +368,63 @@ BEGIN
   CREATE OR REPLACE TEMPORARY TABLE temp_company_forms AS 
   SELECT DISTINCT CAST(cik AS INT64) cik, accessionNumber, form, primaryDocument, isXBRL, isinlineXBRL, CASE WHEN form LIKE '%/A' THEN 1 ELSE 0 END AS is_amendment, CURRENT_DATE() AS valid_from_date, DATE(9999,12, 31) AS valid_to_date, True AS is_current
   FROM raw.ext_dimFiling;
+
+
+  # MONITORING 
+
+  #Test 1 empty source
+  SET invalid_rows = (
+    SELECT IF(COUNT(*) = 0, 1 ,0) FROM temp_company_forms
+  );
+
+  CALL raw.insert_monitoring(
+  execution_timestamp,
+  'dimFiling',
+  'does_periods_overlap',
+  invalid_rows,
+  'Source table is empty'
+);
+
+  ASSERT invalid_rows = 0
+  AS 'Source table is empty';
+
+
+
+  #Test2 overlaping periods
+  SET invalid_rows = (SELECT COUNTIF(cte.previous_valid_to > cte.valid_from_date) 
+  FROM (
+    SELECT valid_from_date, MAX(valid_to_date) OVER(PARTITION BY cik, accessionNumber ORDER BY valid_from_date ROWS BETWEEN UNBOUNDED      PRECEDING AND 1 PRECEDING) AS previous_valid_to FROM temp_company_forms
+  ) cte
+);
+
+  CALL raw.insert_monitoring(
+  execution_timestamp,
+  'dimFiling',
+  'does_periods_overlap',
+  invalid_rows,
+  'Overlaping periods'
+);
+
+  ASSERT invalid_rows = 0
+  AS 'Overlaping periods';
+
+
+  #Test3 accession_number wrong format or null
+  SET invalid_rows = (
+    SELECT COUNT(*) FROM temp_company_forms
+    WHERE accessionNumber IS NULL OR NOT REGEXP_CONTAINS(accessionNumber, r'^[0-9]{10}-[0-9]{2}-[0-9]{6}$')
+  );
+
+  CALL raw.insert_monitoring(
+  execution_timestamp,
+  'dimFiling',
+  'accessionNumber wrong format',
+  invalid_rows,
+  'accessionNumber is either null or wrong format'
+);
+
+  ASSERT invalid_rows = 0
+  AS 'accessionNumber is either null or wrong format';
 
 
 ## MERGE INTO raw.dimFiling
