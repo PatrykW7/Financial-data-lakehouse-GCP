@@ -505,7 +505,7 @@ BEGIN
 END;
 
 CALL raw.insert_dimTicker(
-  'gs://project-dev-storage/staging/company_tickers/companyTickers_stg_2026-10-31'
+  'gs://project-dev-storage/staging/company_tickers/companyTickers_stg_2026-12-16'
 );
 
 
@@ -755,7 +755,7 @@ BEGIN
 END;  
 
 
-CALL raw.insert_dimFiling('gs://project-dev-storage/silver/company_forms/2026-11-01');
+CALL raw.insert_dimFiling('gs://project-dev-storage/silver/company_forms/2026-12-16');
 
 
 
@@ -859,8 +859,7 @@ ASSERT invalid_rows = 0
 AS 'Duplicated financial metric business key';
 
 
-  #TRANSACTIOn
-
+  #TRANSACTION
   BEGIN TRANSACTION;
 
   BEGIN
@@ -1126,7 +1125,7 @@ FROM UNNEST (
 ORDER BY 1 ASC
 */
 
-
+SELECT * FROM raw.dimUnit
 
 CREATE OR REPLACE PROCEDURE raw.insert_dimDate()
 BEGIN
@@ -1161,11 +1160,182 @@ END;
 
 CALL raw.insert_dimDate();
 
+SELECT * FROM raw.dimTicker;
+
+### FACT TABLES
+
+# FactFinancialXBRL
+
+# INT64 GENERATED ALWAYS AS IDENTITY(START WITH 1 INCREMENT BY 1),
+
+
+CREATE OR REPLACE TABLE raw.FactFinancialXBRL (
+  DWHIdCompany INT64,
+  DWHIdFiling INT64,
+  DWHIdFinancialMetric INT64,
+  DWHIdUnit INT64,
+  DWHIdPeriodStartDate INT64,
+  DWHIdPeriodEndDate INT64,
+  DWHIdFiledDate INT64,
+  period_end_date DATE,
+  value NUMERIC(38, 9),
+  fiscal_year INT64,
+  fiscal_period STRING,
+  frame STRING,
+  record_hash STRING
+)
+PARTITION BY DATE_TRUNC(period_end_date, MONTH)
+CLUSTER BY DWHIdCompany, DWHIdFinancialMetric;
 
 
 
+CREATE OR REPLACE PROCEDURE raw.insert_FactFinancialXBRL(
+  source_link STRING
+)
+BEGIN
 
 
+DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+#DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+#DECLARE invalid_rows INT64;
+  
+CREATE OR REPLACE EXTERNAL TABLE raw.ext_company_facts
+WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
+OPTIONS(
+  format = 'DELTA_LAKE',
+  #uris = ['gs://project-dev-storage/silver/company_facts/2026-12-16']
+  uris = (source_uris)
+);
+
+CREATE TEMPORARY TABLE temp_xbrl AS 
+  SELECT DISTINCT 
+  c.DWHIdCompany,
+  f.DWHIdFiling,
+  m.DWHIdFinancialMetric,
+  u.DWHIdUnit,
+  d_start.DWHIdDate AS DWHIdPeriodStartDate,
+  d_end.DWHIdDate AS DWHIdPeriodEndDate,
+  d_filed.DWHIdDate AS DWHIdFiledDate,
+  CAST(s.end AS DATE) AS period_end_date,
+  s.val,
+  s.fy,
+  s.fp,
+  s.frame,
+  TO_HEX(SHA256(TO_JSON_STRING(STRUCT(
+    s.cik,
+    m.taxonomy,
+    s.fact_name,
+    s.unit_name,
+    s.accn,
+    s.`start`,
+    s.`end`
+  )))) record_hash
+  FROM 
+  raw.ext_company_facts s
+  INNER JOIN raw.dimCompany c ON s.cik = c.cik AND c.is_current = True
+  INNER JOIN raw.dimFiling f ON s.cik = f.cik AND s.accn = f.accession_number
+  INNER JOIN raw.dimFinancial_metric m ON s.fact_name = m.fact_name AND m.taxonomy = 'us-gaap' AND m.is_current = True
+  INNER JOIN raw.dimUnit u ON s.unit_name = u.unit_name
+  LEFT JOIN raw.dimDate d_start ON CAST(s.start AS DATE) = d_start.DataDate
+  INNER JOIN raw.dimDate d_end ON CAST(s.end AS DATE) = d_end.DataDate
+  INNER JOIN raw.dimDate d_filed ON CAST(s.filed AS DATE) = d_filed.DataDate
+  ;
+
+MERGE INTO raw.FactFinancialXBRL tgt
+USING temp_xbrl src ON tgt.record_hash = src.record_hash
+WHEN MATCHED AND tgt.value IS DISTINCT FROM src.val THEN 
+UPDATE SET 
+value = src.val
+
+WHEN NOT MATCHED THEN 
+INSERT (
+  DWHIdCompany,
+  DWHIdFiling,
+  DWHIdFinancialMetric,
+  DWHIdUnit,
+  DWHIdPeriodStartDate,
+  DWHIdPeriodEndDate,
+  DWHIdFiledDate,
+  period_end_date,
+  value,
+  fiscal_year,
+  fiscal_period,
+  frame,
+  record_hash
+  
+)
+
+VALUES(
+  src.DWHIdCompany,
+  src.DWHIdFiling,
+  src.DWHIdFinancialMetric,
+  src.DWHIdUnit,
+  src.DWHIdPeriodStartDate,
+  src.DWHIdPeriodEndDate,
+  src.DWHIdFiledDate,
+  src.period_end_date,
+  src.val,
+  src.fy,
+  src.fp,
+  src.frame,
+  src.record_hash
+);
+
+END;
+
+
+CALL raw.insert_FactFinancialXBRL(
+  'gs://project-dev-storage/silver/company_facts/2026-12-16'
+)
+
+
+SELECT * FROM raw.FactFinancialXBRL
+
+
+#FACT2
+
+CREATE TABLE IF NOT EXISTS raw.FactDailyStockPrice(
+  DWHIdCompany INT64,
+  DWHIdTicker INT64,
+  DWHIdTradingDate INT64,
+  open_price FLOAT64, 
+  high_price FLOAT64,
+  low_price FLOAT64,
+  close_price FLOAT64,
+  volume INT64
+  
+);
+
+CREATE OR REPLACE PROCEDURE raw.insert_FactDailyStockPrice(
+
+BEGIN
+CREATE OR REPLACE EXTERNAL TABLE raw.ext_alpha_vantage
+WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
+OPTIONS(
+  format = 'DELTA_LAKE',
+  #uris = ['gs://project-dev-storage/silver/alpha_vantage/2026-12-16']
+  uris = (source_uris)
+);
+
+
+CREATE TEMPORARY TABLE temp_FactDailyStockPrice AS 
+SELECT DISTINCT 
+c.DWHIdCompany,
+t.DWHIdTicker,
+d.DWHIdDate DWHIdTradingDate,
+av.open,
+av.high,
+av.low,
+av.close,
+av.volume
+FROM raw.ext_alpha_vantage av
+INNER JOIN raw.dimTicker t ON av.symbol = t.ticker
+INNER JOIN raw.dimCompany c ON t.cik = c.cik
+LEFT JOIN raw.dimDate d ON av.date = d.DataDate
+
+  
+END;  
+)
 
 
 
