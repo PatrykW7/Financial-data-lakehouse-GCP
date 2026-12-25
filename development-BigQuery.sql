@@ -1302,13 +1302,19 @@ CREATE TABLE IF NOT EXISTS raw.FactDailyStockPrice(
   high_price FLOAT64,
   low_price FLOAT64,
   close_price FLOAT64,
-  volume INT64
+  volume INT64,
+  record_hash STRING
   
 );
 
 CREATE OR REPLACE PROCEDURE raw.insert_FactDailyStockPrice(
+source_link STRING
+)
 
 BEGIN
+
+DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+
 CREATE OR REPLACE EXTERNAL TABLE raw.ext_alpha_vantage
 WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
 OPTIONS(
@@ -1323,19 +1329,64 @@ SELECT DISTINCT
 c.DWHIdCompany,
 t.DWHIdTicker,
 d.DWHIdDate DWHIdTradingDate,
-av.open,
-av.high,
-av.low,
-av.close,
-av.volume
+av.open open_price,
+av.high high_price,
+av.low low_price,
+av.close close_price,
+av.volume,
+TO_HEX(SHA256(TO_JSON_STRING(STRUCT(av.symbol, av.date
+)))) record_hash
 FROM raw.ext_alpha_vantage av
-INNER JOIN raw.dimTicker t ON av.symbol = t.ticker
-INNER JOIN raw.dimCompany c ON t.cik = c.cik
+INNER JOIN raw.dimTicker t ON av.symbol = t.ticker AND t.is_current = True
+INNER JOIN raw.dimCompany c ON t.cik = c.cik AND c.is_current = True
 LEFT JOIN raw.dimDate d ON av.date = d.DataDate
+;
 
+
+MERGE INTO raw.FactDailyStockPrice tgt USING temp_FactDailyStockPrice src
+ON tgt.record_hash = src.record_hash
+
+WHEN MATCHED AND 
+tgt.open_price IS DISTINCT FROM src.open_price OR
+tgt.high_price IS DISTINCT FROM src.high_price OR 
+tgt.low_price IS DISTINCT FROM src.low_price OR
+tgt.close_price IS DISTINCT FROM src.close_price OR 
+tgt.volume IS DISTINCT FROM src.volume 
+
+THEN UPDATE SET
+open_price = src.open_price,
+high_price = src.high_price,
+low_price = src.low_price,
+close_price = src.close_price,
+volume = src.volume
+
+WHEN NOT MATCHED THEN INSERT (
+  DWHIdCompany,
+  DWHIdTicker,
+  DWHIdTradingDate,
+  open_price,
+  high_price,
+  low_price,
+  close_price,
+  volume,
+  record_hash
+)
+
+VALUES (
+  src.DWHIdCompany,
+  src.DWHIdTicker,
+  src.DWHIdTradingDate,
+  src.open_price,
+  src.high_price,
+  src.low_price,
+  src.close_price,
+  src.volume,
+  src.record_hash
+  
+);
   
 END;  
-)
+
 
 
 
