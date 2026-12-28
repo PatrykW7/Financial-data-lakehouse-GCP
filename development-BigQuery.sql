@@ -58,6 +58,7 @@ BEGIN
   DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
   DECLARE invalid_rows INT64;
   DECLARE load_date DATE DEFAULT CURRENT_DATE();
+  DECLARE check_name STRING;
 
 
   CREATE OR REPLACE EXTERNAL TABLE 
@@ -73,7 +74,10 @@ BEGIN
 
   ### PRE-MERGE MONITORING FOR dimCompany 
 
+  
   # TEST 1 Empty source
+  SET check_name = 'is_source_empty';
+
   SET invalid_rows = (
     SELECT IF(COUNT(*) = 0, 1, 0) FROM tmp_company_facts
   );
@@ -82,7 +86,7 @@ BEGIN
   CALL `raw.insert_monitoring`(
   execution_timestamp,
   'dimCompany',
-  'is_source_empty',
+  check_name,
   invalid_rows,
   'Source table is empty'
   
@@ -93,6 +97,8 @@ BEGIN
 
 
   # TEST 2 Empty cik
+  SET check_name = 'is_cik_empty';
+  
   SET invalid_rows = (
     SELECT COUNT(*) FROM tmp_company_facts 
     WHERE cik IS NULL
@@ -101,7 +107,7 @@ BEGIN
   CALL `raw.insert_monitoring`(
   execution_timestamp,
   'dimCompany',
-  'is_cik_empty',
+  check_name,
   invalid_rows,
   'cik number is empty'
   );
@@ -111,6 +117,8 @@ BEGIN
 
 
   #Test 3 Duplicate cik
+  SET check_name = 'duplicates_occur';
+
   SET invalid_rows = (
     SELECT COUNT(cik) - COUNT(DISTINCT cik) FROM tmp_company_facts
   );
@@ -119,7 +127,7 @@ BEGIN
   CALL `raw.insert_monitoring`(
   execution_timestamp,
   'dimCompany',
-  'duplicates_occur',
+  check_name,
   invalid_rows,
   'duplicated cik in table'
   );
@@ -176,6 +184,8 @@ BEGIN
     # POST-MERGE MONITORING
 
     #TEST1 Multiple active versions
+    SET check_name = 'multiple_active_versions';
+
     SET invalid_rows = (
       SELECT COUNT(*) - COUNT(DISTINCT(cik)) FROM raw.dimCompany 
       WHERE is_current = True
@@ -184,7 +194,7 @@ BEGIN
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimCompany',
-    'multiple_active_versions',
+    check_name,
     invalid_rows,
     'Multiple active versions'
     );
@@ -195,6 +205,8 @@ BEGIN
 
 
     #TEST2 - Invalid validity periods
+    SET check_name = 'invalid_validity_periods';
+
     SET invalid_rows = (
       SELECT COUNT(*) FROM raw.dimCompany 
       WHERE valid_from_date >= valid_to_date
@@ -206,7 +218,7 @@ BEGIN
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimCompany',
-    'invalid_validity_periods',
+    check_name,
     invalid_rows,
     'Invalid validity periods'
     );
@@ -217,6 +229,7 @@ BEGIN
 
 
     #TEST 3 Overlaping validity periods
+    SET check_name = 'overlapping_validity_periods';
 
     SET invalid_rows = (
               SELECT COUNTIF(valid_from_date < previous_valid_to)
@@ -234,7 +247,7 @@ BEGIN
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimCompany',
-    'overlapping_validity_periods',
+    check_name,
     invalid_rows,
     'Overlapping validity periods'
     );
@@ -252,7 +265,7 @@ BEGIN
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimCompany',
-    'transaction_execution_error',
+    check_name,
     NULL,
     @@error.message
     );
@@ -296,6 +309,7 @@ BEGIN
   DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
   DECLARE invalid_rows INT64;
   DECLARE load_date DATE DEFAULT CURRENT_DATE();
+  DECLARE check_name STRING;
 
   
 # BIGLAKE TABLE
@@ -1196,8 +1210,9 @@ BEGIN
 
 
 DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
-#DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
-#DECLARE invalid_rows INT64;
+DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+DECLARE invalid_rows INT64;
+
   
 CREATE OR REPLACE EXTERNAL TABLE raw.ext_company_facts
 WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
@@ -1240,49 +1255,159 @@ CREATE TEMPORARY TABLE temp_xbrl AS
   INNER JOIN raw.dimDate d_end ON CAST(s.end AS DATE) = d_end.DataDate
   INNER JOIN raw.dimDate d_filed ON CAST(s.filed AS DATE) = d_filed.DataDate
   ;
+           
+# TRANSACTION
+BEGIN
 
-MERGE INTO raw.FactFinancialXBRL tgt
-USING temp_xbrl src ON tgt.record_hash = src.record_hash
-WHEN MATCHED AND tgt.value IS DISTINCT FROM src.val THEN 
-UPDATE SET 
-value = src.val
+BEGIN TRANSACTION;
 
-WHEN NOT MATCHED THEN 
-INSERT (
-  DWHIdCompany,
-  DWHIdFiling,
-  DWHIdFinancialMetric,
-  DWHIdUnit,
-  DWHIdPeriodStartDate,
-  DWHIdPeriodEndDate,
-  DWHIdFiledDate,
-  period_end_date,
-  value,
-  fiscal_year,
-  fiscal_period,
-  frame,
-  record_hash
+  MERGE INTO raw.FactFinancialXBRL tgt
+  USING temp_xbrl src ON tgt.record_hash = src.record_hash
+  WHEN MATCHED AND tgt.value IS DISTINCT FROM src.val THEN 
+  UPDATE SET 
+  value = src.val
+
+  WHEN NOT MATCHED THEN 
+  INSERT (
+    DWHIdCompany,
+    DWHIdFiling,
+    DWHIdFinancialMetric,
+    DWHIdUnit,
+    DWHIdPeriodStartDate,
+    DWHIdPeriodEndDate,
+    DWHIdFiledDate,
+    period_end_date,
+    value,
+    fiscal_year,
+    fiscal_period,
+    frame,
+    record_hash
+    
+  )
+
+  VALUES(
+    src.DWHIdCompany,
+    src.DWHIdFiling,
+    src.DWHIdFinancialMetric,
+    src.DWHIdUnit,
+    src.DWHIdPeriodStartDate,
+    src.DWHIdPeriodEndDate,
+    src.DWHIdFiledDate,
+    src.period_end_date,
+    src.val,
+    src.fy,
+    src.fp,
+    src.frame,
+    src.record_hash
+  );
+
+ 
+  #POST-MERGE 1 COMPLETNESS AND QUALITY
+
+  SET invalid_rows = (
+    SELECT COUNT(*)
+    FROM temp_xbrl src
+    LEFT JOIN raw.FactFinancialXBRL tgt
+        ON src.record_hash = tgt.record_hash
+    WHERE tgt.record_hash IS NULL
+        OR tgt.value IS DISTINCT FROM src.val
+  );
   
-)
+  CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactFinancialXBRL',
+    'post_merge_value_integrity',
+    invalid_rows,
+    'Missing records or incorrect XBRL values'
+  );
 
-VALUES(
-  src.DWHIdCompany,
-  src.DWHIdFiling,
-  src.DWHIdFinancialMetric,
-  src.DWHIdUnit,
-  src.DWHIdPeriodStartDate,
-  src.DWHIdPeriodEndDate,
-  src.DWHIdFiledDate,
-  src.period_end_date,
-  src.val,
-  src.fy,
-  src.fp,
-  src.frame,
-  src.record_hash
-);
+
+  ASSERT invalid_rows = 0
+  AS 'Missing records or incorrect XBRL values';
+  
+
+  #POST-MERGE 2 DUPLICATES IN HASH_RECORD
+
+  SET invalid_rows = (
+    SELECT COUNT(record_hash) - COUNT(DISTINCT record_hash)
+    FROM raw.FactFinancialXBRL
+  );
+
+
+  CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactFinancialXBRL',
+    'post_merge_duplicate_hash',
+    invalid_rows,
+    'Duplicate record_hash'
+  );
+
+
+  ASSERT invalid_rows = 0
+  AS 'Duplicate record_hash';
+
+
+  # POST-MERGE 3 LACK OF REQUIRED FIELDS
+  SET invalid_rows = (
+    SELECT COUNT(*)
+    FROM raw.FactFinancialXBRL tgt
+    LEFT JOIN temp_xbrl src
+    ON tgt.record_hash = src.record_hash
+    WHERE src.record_hash IS NOT NULL
+    AND (
+      tgt.DWHIdCompany IS NULL
+      OR tgt.DWHIdFiling IS NULL
+      OR tgt.DWHIdFinancialMetric IS NULL
+      OR tgt.DWHIdUnit IS NULL
+      OR tgt.DWHIdPeriodEndDate IS NULL
+      OR tgt.DWHIdFiledDate IS NULL
+      OR tgt.period_end_date IS NULL
+      OR tgt.value IS NULL
+      )
+  );
+
+
+  CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactFinancialXBRL',
+    'post_merge_null_validation',
+    invalid_rows,
+    'Missing required values'
+  );
+
+
+  ASSERT invalid_rows = 0
+  AS 'Missing required values';
+
+
+  COMMIT TRANSACTION;
+
+
+EXCEPTION WHEN ERROR THEN
+
+  ROLLBACK TRANSACTION;
+  
+
+  CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactFinancialXBRL',
+    'Transacial validation error',
+    invalid_rows,
+    @@error.message
+  );
+
+  RAISE;
+  
+
 
 END;
 
+END;
+
+
+
+
+TRUNCATE TABLE raw.FactFinancialXBRL
 
 CALL raw.insert_FactFinancialXBRL(
   'gs://project-dev-storage/silver/company_facts/2026-12-16'
@@ -1346,12 +1471,13 @@ LEFT JOIN raw.dimDate d ON av.date = d.DataDate
 MERGE INTO raw.FactDailyStockPrice tgt USING temp_FactDailyStockPrice src
 ON tgt.record_hash = src.record_hash
 
-WHEN MATCHED AND 
+WHEN MATCHED AND (
 tgt.open_price IS DISTINCT FROM src.open_price OR
 tgt.high_price IS DISTINCT FROM src.high_price OR 
 tgt.low_price IS DISTINCT FROM src.low_price OR
 tgt.close_price IS DISTINCT FROM src.close_price OR 
 tgt.volume IS DISTINCT FROM src.volume 
+)
 
 THEN UPDATE SET
 open_price = src.open_price,
@@ -1386,6 +1512,107 @@ VALUES (
 );
   
 END;  
+
+
+#FACT3 FactSECFiling
+
+#'gs://project-dev-storage/silver/company_forms/2026-12-16'
+
+
+CREATE TABLE raw.FactSecFiling(
+  DWHIdCompany INT64,
+  DWHIdFiling INT64,
+  DWHIdFilingDate INT64,
+  DWHIdReportDate INT64,
+  FilingCount INT64,
+  record_hash STRING
+);
+
+
+CREATE OR REPLACE PROCEDURE raw.insert_FactSecFiling(
+  source_link STRING
+)
+BEGIN 
+DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+
+CREATE OR REPLACE EXTERNAL TABLE raw.ext_company_forms
+WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
+OPTIONS(
+  format = 'DELTA_LAKE',
+  uris = (source_uris)
+);
+
+
+CREATE OR REPLACE TEMPORARY TABLE temp_forms AS 
+SELECT DISTINCT 
+c.DWHIdCompany, 
+f.DWHIdFiling,
+d_filing.DWHIdDate DWHIdFilingDate,
+d_report.DWHIdDate DWHIdReportDate,
+1 FilingCount,
+TO_HEX(SHA256(TO_JSON_STRING(STRUCT(cf.cik, cf.accessionNumber
+)))) record_hash
+FROM raw.ext_company_forms cf
+INNER JOIN raw.dimCompany c ON CAST(cf.cik AS INT64) = c.cik AND c.is_current = True
+INNER JOIN raw.dimFiling f ON CAST(cf.cik AS INT64) = f.cik AND cf.accessionNumber = f.accession_number
+LEFT JOIN raw.dimDate d_filing ON CAST(cf.filingDate AS DATE) = d_filing.DataDate
+LEFT JOIN raw.dimDate d_report ON SAFE_CAST(cf.reportDate AS DATE) = d_report.DataDate
+;
+
+
+MERGE INTO raw.FactSecFiling tgt
+USING temp_forms src ON 
+tgt.record_hash = src.record_hash
+
+WHEN MATCHED AND (
+  tgt.DWHIdFiling IS DISTINCT FROM src.DWHIdFiling OR 
+  tgt.DWHIdReportDate IS DISTINCT FROM src.DWHIdReportDate
+)
+
+THEN UPDATE SET 
+  DWHIdFiling = src.DWHIdFiling,
+  DWHIdReportDate = src.DWHIdReportDate
+
+
+WHEN NOT MATCHED THEN INSERT(
+  DWHIdCompany,
+  DWHIdFiling,
+  DWHIdFilingDate,
+  DWHIdReportDate,
+  FilingCount,
+  record_hash
+)
+
+
+VALUES (
+  src.DWHIdCompany,
+  src.DWHIdFiling,
+  src.DWHIdFilingDate,
+  src.DWHIdReportDate,
+  src.FilingCount,
+  src.record_hash
+);
+
+
+END;
+
+
+
+
+
+CALL raw.insert_FactSecFiling(
+  'gs://project-dev-storage/silver/company_forms/2026-12-16'
+)
+
+
+
+SELECT * FROM raw.ext_company_forms
+
+
+SELECT * FROM raw.FactSecFiling WHERE DWHIdFilingDate IS NOT NULL AND DWHIdReportDate IS NOT NULL
+
+
+
 
 
 
