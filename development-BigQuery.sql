@@ -136,10 +136,13 @@ BEGIN
   AS 'duplicated cik in table';
 
 
-  # TRANSACTION
-  BEGIN TRANSACTION;
+  SET check_name = 'merge';
+  SET invalid_rows = NULL;
 
+  # TRANSACTION
   BEGIN
+
+  BEGIN TRANSACTION;
   
     # UPSERT
     MERGE INTO raw.dimCompany tgt USING (
@@ -262,11 +265,12 @@ BEGIN
   
     ROLLBACK TRANSACTION;
 
+
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimCompany',
     check_name,
-    NULL,
+    invalid_rows,
     @@error.message
     );
 
@@ -329,6 +333,8 @@ BEGIN
   ### PRE-MERGE MONITORING FOR dimTicker
 
   #Test 1 Empty source
+  SET check_name = 'is_source_empty';
+
   SET invalid_rows = (
   SELECT IF(COUNT(*) = 0, 1, 0) AS ivalid_rows FROM tmp_company_tickers
   );
@@ -336,7 +342,7 @@ BEGIN
   CALL raw.insert_monitoring(
     execution_timestamp,
     'dimTicker',
-    'is_source_empty',
+    check_name,
     invalid_rows,
     'Source table is empty'
   );
@@ -347,6 +353,8 @@ BEGIN
   
 
   #Test 2 Empty CIK 
+  SET check_name = 'cik_or_ticker_empty';
+
   SET invalid_rows = (
     SELECT COUNT(*) FROM tmp_company_tickers 
     WHERE cik IS NULL 
@@ -358,7 +366,7 @@ BEGIN
   CALL `raw.insert_monitoring`(
   execution_timestamp,
   'dimTicker',
-  'cik_or_ticker_empty',
+  check_name,
   invalid_rows,
   'either cik number or ticker is empty'
   );
@@ -368,26 +376,34 @@ BEGIN
 
 
   #Test 3 Duplicate cik
+  SET check_name = 'duplicates_occur';
+
   SET invalid_rows = (
-    SELECT COUNT(*) - COUNT(DISTINCT CONCAT(cik, '|', ticker)) FROM tmp_company_tickers 
+    SELECT COUNT(*) -
+           COUNT(DISTINCT CONCAT(CAST(cik AS STRING), '|', ticker))
+    FROM tmp_company_tickers
   );
   
 
   CALL `raw.insert_monitoring`(
   execution_timestamp,
   'dimTicker',
-  'duplicates_occur',
+  check_name,
   invalid_rows,
-  'duplicated cik in table'
+  'duplicated cik and ticker in table'
   );
 
   ASSERT invalid_rows = 0
   AS 'duplicated cik in table';
 
-  #TRANSACTION
-  BEGIN TRANSACTION;
 
-  BEGIN 
+  SET check_name = 'merge';
+  SET invalid_rows = NULL;
+
+  #TRANSACTION
+  BEGIN
+
+  BEGIN TRANSACTION; 
 
 
     MERGE INTO `gcp-pde-498614.raw.dimTicker` tgt
@@ -424,8 +440,8 @@ BEGIN
 
     WHEN MATCHED AND src.action IN ('UPDATE','DELETE') THEN
     UPDATE SET 
-      tgt.valid_to_date = load_date,
-      tgt.is_current = False
+      valid_to_date = load_date,
+      is_current = False
     
     
     WHEN NOT MATCHED AND src.action = 'INSERT' THEN 
@@ -436,15 +452,20 @@ BEGIN
 
     #POST-MEGE MONITORING FOR dimTicker
     #TEST 1 Multiple active versions
+    SET check_name = 'multiple_active_versions';
+
     SET invalid_rows = (
-      SELECT COUNT(*) - COUNT(DISTINCT(CONCAT(cik, '|', ticker))) FROM raw.dimTicker WHERE is_current = True
+    SELECT COUNT(*) -
+           COUNT(DISTINCT CONCAT(CAST(cik AS STRING), '|', ticker))
+    FROM raw.dimTicker
+    WHERE is_current = TRUE
     );
 
 
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimTicker',
-    'multiple_active_versions',
+    check_name,
     invalid_rows,
     'Multiple active versions'
     );
@@ -453,6 +474,8 @@ BEGIN
     AS 'Multiple active versions';
 
     #TEST 2 Invalid validity periods
+    SET check_name = 'invalid_validity_periods';
+
     SET invalid_rows = (
       SELECT COUNT(*) FROM raw.dimTicker
       WHERE valid_from_date >= valid_to_date 
@@ -464,7 +487,7 @@ BEGIN
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimTicker',
-    'invalid_validity_periods',
+    check_name,
     invalid_rows,
     'Invalid validity periods'
     );
@@ -474,24 +497,26 @@ BEGIN
     AS 'Invalid validity periods';
 
 
-      # TEST 3 Overlaping validity periods
-      SET invalid_rows = (
-        SELECT COUNTIF(valid_from_date < previous_valid_to)
-        FROM (
-          SELECT valid_from_date,
-            MAX(valid_to_date) OVER (
-              PARTITION BY cik, ticker
-              ORDER BY valid_from_date, DWHIdTicker
-              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-            ) AS previous_valid_to
-          FROM raw.dimTicker
-        )
-      );
+    # TEST 3 Overlaping validity periods
+    SET check_name = 'overlapping_validity_periods';
+
+    SET invalid_rows = (
+      SELECT COUNTIF(valid_from_date < previous_valid_to)
+      FROM (
+        SELECT valid_from_date,
+          MAX(valid_to_date) OVER (
+            PARTITION BY cik, ticker
+            ORDER BY valid_from_date, DWHIdTicker
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+          ) AS previous_valid_to
+        FROM raw.dimTicker
+      )
+    );
 
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimTicker',
-    'overlapping_validity_periods',
+    check_name,
     invalid_rows,
     'Overlapping validity periods'
     );
@@ -508,8 +533,8 @@ BEGIN
     CALL `raw.insert_monitoring`(
     execution_timestamp,
     'dimTicker',
-    'transaction_execution_error',
-    NULL,
+    check_name,
+    invalid_rows,
     @@error.message
     ); 
 
@@ -560,6 +585,8 @@ BEGIN
   DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
   DECLARE invalid_rows INT64;
   DECLARE load_date DATE DEFAULT CURRENT_DATE();
+  DECLARE check_name STRING;
+  
   
   CREATE OR REPLACE EXTERNAL TABLE raw.ext_dimFiling
   WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
@@ -576,6 +603,8 @@ BEGIN
   # PRE-MERGE MONITORING 
 
   #Test 1 empty source
+  SET check_name = 'is_source_empty';
+
   SET invalid_rows = (
     SELECT IF(COUNT(*) = 0, 1 ,0) FROM temp_company_forms
   );
@@ -583,7 +612,7 @@ BEGIN
   CALL raw.insert_monitoring(
   execution_timestamp,
   'dimFiling',
-  'is_source_empty',
+  check_name,
   invalid_rows,
   'Source table is empty'
 );
@@ -593,14 +622,16 @@ BEGIN
 
 
   #Test2 duplicates business key
+  SET check_name = 'business_key_duplicates';
+
   SET invalid_rows = (
-    SELECT COUNT(*) - COUNT(DISTINCT CONCAT(cik, '|', accessionNumber)) FROM temp_company_forms
+    SELECT COUNT(*) - COUNT(DISTINCT CONCAT(CAST(cik AS STRING), '|', accessionNumber)) FROM temp_company_forms
 );
 
   CALL raw.insert_monitoring(
   execution_timestamp,
   'dimFiling',
-  'business_key_duplicates',
+  check_name,
   invalid_rows,
   'Business keys duplicates'
 );
@@ -610,6 +641,8 @@ BEGIN
 
 
   #Test3 accession_number wrong format or null
+  SET check_name = 'accessionNumber_wrong_format';
+
   SET invalid_rows = (
     SELECT COUNT(*) FROM temp_company_forms
     WHERE cik IS NULL 
@@ -620,7 +653,7 @@ BEGIN
   CALL raw.insert_monitoring(
   execution_timestamp,
   'dimFiling',
-  'accessionNumber_wrong_format',
+  check_name,
   invalid_rows,
   'accessionNumber is either null or wrong format'
 );
@@ -628,10 +661,13 @@ BEGIN
   ASSERT invalid_rows = 0
   AS 'accessionNumber is either null or wrong format';
 
+  SET check_name = 'merge';
+  SET invalid_rows = NULL;
+
   #TRANSACTION
 
-  BEGIN TRANSACTION;
   BEGIN
+  BEGIN TRANSACTION;
   
     ## MERGE INTO raw.dimFiling
     MERGE INTO raw.dimFiling tgt USING (
@@ -673,8 +709,8 @@ BEGIN
 
     WHEN MATCHED AND src.action IN ('UPDATE','DELETE') THEN
     UPDATE SET
-      tgt.is_current = False,
-      tgt.valid_to_date = load_date
+      is_current = False,
+      valid_to_date = load_date
 
 
     WHEN NOT MATCHED AND src.action = 'INSERT'
@@ -684,15 +720,17 @@ BEGIN
     # POST-MERGE MONITORING
 
     #TEST 1 Multiple active versions
+    SET check_name = 'multiple_active_versions';
+
     SET invalid_rows = (
-      SELECT COUNT(*) - COUNT(DISTINCT(CONCAT(cik,'|',accession_number))) FROM raw.dimFiling
+      SELECT COUNT(*) - COUNT(DISTINCT(CONCAT(CAST(cik AS STRING),'|',accession_number))) FROM raw.dimFiling
       WHERE is_current = True
     );
 
     CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFiling',
-    'multiple_active_versions',
+    check_name,
     invalid_rows,
     'Multiple active versions'
     );
@@ -702,6 +740,7 @@ BEGIN
 
 
     #TEST 2 Invalid validity periods
+    SET check_name = 'invalid_validity_periods';
 
     SET invalid_rows = (
       SELECT COUNT(*) FROM raw.dimFiling
@@ -714,7 +753,7 @@ BEGIN
     CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFiling',
-    'invalid_validity_periods',
+    check_name,
     invalid_rows,
     'Invalid validity periods'
     );
@@ -724,6 +763,7 @@ BEGIN
 
 
     #TEST 3 Overlaping validity periods
+    SET check_name = 'overlapping_validity_periods';
 
     SET invalid_rows = (
     SELECT COUNTIF(valid_from_date < previous_valid_to)
@@ -741,7 +781,7 @@ BEGIN
     CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFiling',
-    'overlapping_validity_periods',
+    check_name,
     invalid_rows,
     'Overlapping validity periods'
     );
@@ -758,8 +798,8 @@ BEGIN
     CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFiling',
-    'transaction_execution_error',
-    NULL,
+    check_name,
+    invalid_rows,
     @@error.message
     ); 
 
@@ -767,6 +807,7 @@ BEGIN
 
   END;
 END;  
+
 
 
 CALL raw.insert_dimFiling('gs://project-dev-storage/silver/company_forms/2026-12-16');
@@ -796,6 +837,7 @@ DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
 DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
 DECLARE invalid_rows INT64;
 DECLARE load_date DATE DEFAULT CURRENT_DATE();
+DECLARE check_name STRING;
 
 
 CREATE OR REPLACE EXTERNAL TABLE raw.dimFinancial_metric_ext
@@ -814,6 +856,7 @@ FROM raw.dimFinancial_metric_ext;
 #PRE-MERGE Monitoring 
 
 #Test 1 empty source
+SET check_name = 'is_source_empty';
 
 SET invalid_rows = (
   SELECT IF(COUNT(*) = 0, 1, 0) FROM temp_dimFinancial_metric
@@ -822,7 +865,7 @@ SET invalid_rows = (
 CALL raw.insert_monitoring(
   execution_timestamp,
   'dimFinancial_metric',
-  'is_source_empty',
+  check_name,
   invalid_rows,
   'Source table is empty'
 );
@@ -833,6 +876,7 @@ AS 'Source table is empty';
 
 
 #TEST2 wrong fact_name OR NULL
+SET check_name = 'fact_name_wrong_data';
 
 SET invalid_rows = (
   SELECT COUNT(*) FROM temp_dimFinancial_metric 
@@ -844,7 +888,7 @@ SET invalid_rows = (
 CALL raw.insert_monitoring(
 execution_timestamp,
 'dimFinancial_metric',
-'fact_name_wrong_data',
+check_name,
 invalid_rows,
 'fact_name is empty'
 );
@@ -855,6 +899,7 @@ AS 'fact_name is empty';
 
 
 #Test 3 business key duplicates
+SET check_name = 'duplicates_occur';
 
 SET invalid_rows = (
   SELECT COUNT(*) - COUNT(DISTINCT CONCAT(taxonomy, '|', fact_name)) FROM temp_dimFinancial_metric
@@ -864,7 +909,7 @@ SET invalid_rows = (
 CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFinancial_metric',
-    'duplicates_occur',
+    check_name,
     invalid_rows,
     'Duplicated financial metric business key'
 );
@@ -872,12 +917,13 @@ CALL raw.insert_monitoring(
 ASSERT invalid_rows = 0
 AS 'Duplicated financial metric business key';
 
+  SET check_name = 'merge';
+  SET invalid_rows = NULL;
 
   #TRANSACTION
+  BEGIN 
+
   BEGIN TRANSACTION;
-
-  BEGIN
-
 
   MERGE INTO raw.dimFinancial_metric tgt
   USING (
@@ -914,8 +960,8 @@ AS 'Duplicated financial metric business key';
 
     WHEN MATCHED AND src.action IN ('UPDATE', 'DELETE') THEN
     UPDATE SET
-      tgt.valid_to_date = load_date,
-      tgt.is_current = False
+      valid_to_date = load_date,
+      is_current = False
 
     
     WHEN NOT MATCHED AND src.action = 'INSERT' THEN 
@@ -925,6 +971,7 @@ AS 'Duplicated financial metric business key';
     #POST-MERGE MONITORING
 
     #TEST 1 Multiple active versions
+    SET check_name = 'multiple_active_versions';
 
     SET invalid_rows = (
       SELECT COUNT(*) - COUNT(DISTINCT(CONCAT(taxonomy,'|', fact_name))) FROM raw.dimFinancial_metric
@@ -935,7 +982,7 @@ AS 'Duplicated financial metric business key';
     CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFinancial_metric',
-    'multiple_active_versions',
+    check_name,
     invalid_rows,
     'Multiple active versions'
   );
@@ -946,6 +993,8 @@ AS 'Duplicated financial metric business key';
 
 
     #TEST 2 Invalid validity periods
+    SET check_name = 'invalid_validity_periods';
+
     SET invalid_rows = (
       SELECT COUNT(*) FROM raw.dimFinancial_metric
       WHERE valid_from_date >= valid_to_date
@@ -956,7 +1005,7 @@ AS 'Duplicated financial metric business key';
       CALL raw.insert_monitoring(
       execution_timestamp,
       'dimFinancial_metric',
-      'invalid_validity_periods',
+      check_name,
       invalid_rows,
       'Invalid validity periods'
     );
@@ -967,6 +1016,8 @@ AS 'Duplicated financial metric business key';
 
 
     #TEST 3 Overlapping validity periods
+    SET check_name = 'overlapping_validity_periods';
+
     SET invalid_rows = (
       SELECT COUNTIF(valid_from_date < previous_valid_to)
       FROM (
@@ -984,7 +1035,7 @@ AS 'Duplicated financial metric business key';
     CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFinancial_metric',
-    'overlapping_validity_periods',
+    check_name,
     invalid_rows,
     'Overlapping validity periods'
     );
@@ -1002,8 +1053,8 @@ AS 'Duplicated financial metric business key';
     CALL raw.insert_monitoring(
     execution_timestamp,
     'dimFinancial_metric',
-    'transaction_execution_error',
-    NULL,
+    check_name,
+    invalid_rows,
     @@error.message
     );
   
@@ -1033,6 +1084,7 @@ BEGIN
   DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
   DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
   DECLARE invalid_rows INT64;
+  DECLARE check_name STRING;
    
   CREATE OR REPLACE EXTERNAL TABLE raw.dimUnit_ext
   WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
@@ -1054,6 +1106,7 @@ BEGIN
   # MONITORING 
 
   #Test 1 Empty source
+  SET check_name = 'is_source_empty';
 
   SET invalid_rows = (
     SELECT IF(COUNT(*)= 0, 1,0) FROM tmp_dimUnit
@@ -1062,7 +1115,7 @@ BEGIN
   CALL raw.insert_monitoring(
   execution_timestamp,
   'dimUnit',
-  'is_source_empty',
+  check_name,
   invalid_rows,
   'Source table is empty'
 );
@@ -1072,6 +1125,7 @@ BEGIN
   AS 'Source table is empty';
 
   # Test 2 empty unit_name
+  SET check_name = 'unit_name_empty';
 
   SET invalid_rows = (
     SELECT COUNT(*) FROM tmp_dimUnit WHERE unit_name IS NULL or unit_name = ''
@@ -1080,7 +1134,7 @@ BEGIN
   CALL raw.insert_monitoring(
   execution_timestamp,
   'dimUnit',
-  'unit_name_empty',
+  check_name,
   invalid_rows,
   'unit_name is empty'
 );
@@ -1089,14 +1143,94 @@ BEGIN
   ASSERT invalid_rows = 0
   AS 'unit_name is empty';
   
+  SET check_name = 'merge';
+  SET invalid_rows = NULL;
 
-  TRUNCATE TABLE raw.dimUnit;
+  # TRANSACTION
+  BEGIN
+  BEGIN TRANSACTION;
 
-  INSERT INTO raw.dimUnit (unit_name, unit_category)
-  SELECT unit_name, unit_category FROM tmp_dimUnit;
+    MERGE INTO raw.dimUnit tgt
+    USING tmp_dimUnit src
+    ON tgt.unit_name = src.unit_name
 
+    WHEN MATCHED AND
+      tgt.unit_category IS DISTINCT FROM src.unit_category
+    THEN UPDATE SET
+      unit_category = src.unit_category
+
+    WHEN NOT MATCHED THEN
+    INSERT (unit_name, unit_category)
+    VALUES (src.unit_name, src.unit_category);
+
+
+    # POST-MERGE TEST 1: SOURCE INTEGRITY
+
+    SET check_name = 'post_merge_unit_integrity';
+
+    SET invalid_rows = (
+      SELECT COUNT(*)
+      FROM tmp_dimUnit src
+      LEFT JOIN raw.dimUnit tgt
+        ON src.unit_name = tgt.unit_name
+      WHERE tgt.unit_name IS NULL
+         OR tgt.unit_category IS DISTINCT FROM src.unit_category
+    );
+
+    CALL raw.insert_monitoring(
+      execution_timestamp,
+      'dimUnit',
+      check_name,
+      invalid_rows,
+      'Missing units or incorrect categories'
+    );
+
+    ASSERT invalid_rows = 0
+    AS 'Missing units or incorrect categories';
+
+
+    # POST-MERGE TEST 2: DUPLICATE UNIT_NAME
+
+    SET check_name = 'post_merge_duplicate_units';
+
+    SET invalid_rows = (
+      SELECT COUNT(*) - COUNT(DISTINCT unit_name)
+      FROM raw.dimUnit
+    );
+
+    CALL raw.insert_monitoring(
+      execution_timestamp,
+      'dimUnit',
+      check_name,
+      invalid_rows,
+      'Duplicate unit_name'
+    );
+
+    ASSERT invalid_rows = 0
+    AS 'Duplicate unit_name';
+
+
+    COMMIT TRANSACTION;
+
+  EXCEPTION WHEN ERROR THEN
+
+    ROLLBACK TRANSACTION;
+
+    CALL raw.insert_monitoring(
+      execution_timestamp,
+      'dimUnit',
+      check_name,
+      invalid_rows,
+      @@error.message
+    );
+
+    RAISE;
+
+  END;
 
 END;
+
+  
 
 CALL raw.insert_dimUnit();
 
@@ -1118,28 +1252,7 @@ CREATE OR REPLACE TABLE raw.dimDate(
 );
 
 
-/*
-SELECT
-CAST(FORMAT_DATE('%Y%m%d', DataDate) AS INT64) AS DWHDataDate,
-DataDate, 
-EXTRACT(YEAR FROM DataDate) year,
-EXTRACT(QUARTER FROM DataDate) quarter,
-EXTRACT(MONTH FROM DataDate) month,
-EXTRACT(DAY FROM DataDate) day,
-CASE WHEN
-  EXTRACT(DAYOFWEEK FROM DataDate) > 5 THEN True
-  ELSE False
-  END AS day_of_week
-FROM UNNEST (
-  GENERATE_DATE_ARRAY(
-  DATE '2025-01-01',
-  CURRENT_DATE()
-  ) 
-) DataDate
-ORDER BY 1 ASC
-*/
-
-SELECT * FROM raw.dimUnit
+SELECT * FROM raw.dimUnit;
 
 CREATE OR REPLACE PROCEDURE raw.insert_dimDate()
 BEGIN
@@ -1212,6 +1325,7 @@ BEGIN
 DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
 DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
 DECLARE invalid_rows INT64;
+DECLARE check_name STRING;
 
   
 CREATE OR REPLACE EXTERNAL TABLE raw.ext_company_facts
@@ -1248,7 +1362,7 @@ CREATE TEMPORARY TABLE temp_xbrl AS
   FROM 
   raw.ext_company_facts s
   INNER JOIN raw.dimCompany c ON s.cik = c.cik AND c.is_current = True
-  INNER JOIN raw.dimFiling f ON s.cik = f.cik AND s.accn = f.accession_number
+  INNER JOIN raw.dimFiling f ON s.cik = f.cik AND s.accn = f.accession_number AND f.is_current = True
   INNER JOIN raw.dimFinancial_metric m ON s.fact_name = m.fact_name AND m.taxonomy = 'us-gaap' AND m.is_current = True
   INNER JOIN raw.dimUnit u ON s.unit_name = u.unit_name
   LEFT JOIN raw.dimDate d_start ON CAST(s.start AS DATE) = d_start.DataDate
@@ -1256,9 +1370,10 @@ CREATE TEMPORARY TABLE temp_xbrl AS
   INNER JOIN raw.dimDate d_filed ON CAST(s.filed AS DATE) = d_filed.DataDate
   ;
            
+  SET check_name = 'merge';
+  SET invalid_rows = NULL;
 # TRANSACTION
 BEGIN
-
 BEGIN TRANSACTION;
 
   MERGE INTO raw.FactFinancialXBRL tgt
@@ -1303,7 +1418,8 @@ BEGIN TRANSACTION;
 
  
   #POST-MERGE 1 COMPLETNESS AND QUALITY
-
+  SET check_name = 'post_merge_value_integrity';
+  
   SET invalid_rows = (
     SELECT COUNT(*)
     FROM temp_xbrl src
@@ -1316,7 +1432,7 @@ BEGIN TRANSACTION;
   CALL raw.insert_monitoring(
     execution_timestamp,
     'FactFinancialXBRL',
-    'post_merge_value_integrity',
+    check_name,
     invalid_rows,
     'Missing records or incorrect XBRL values'
   );
@@ -1327,6 +1443,7 @@ BEGIN TRANSACTION;
   
 
   #POST-MERGE 2 DUPLICATES IN HASH_RECORD
+  SET check_name = 'post_merge_duplicate_hash';
 
   SET invalid_rows = (
     SELECT COUNT(record_hash) - COUNT(DISTINCT record_hash)
@@ -1337,7 +1454,7 @@ BEGIN TRANSACTION;
   CALL raw.insert_monitoring(
     execution_timestamp,
     'FactFinancialXBRL',
-    'post_merge_duplicate_hash',
+    check_name,
     invalid_rows,
     'Duplicate record_hash'
   );
@@ -1348,6 +1465,8 @@ BEGIN TRANSACTION;
 
 
   # POST-MERGE 3 LACK OF REQUIRED FIELDS
+  SET check_name = 'post_merge_null_validation';
+
   SET invalid_rows = (
     SELECT COUNT(*)
     FROM raw.FactFinancialXBRL tgt
@@ -1370,7 +1489,7 @@ BEGIN TRANSACTION;
   CALL raw.insert_monitoring(
     execution_timestamp,
     'FactFinancialXBRL',
-    'post_merge_null_validation',
+    check_name,
     invalid_rows,
     'Missing required values'
   );
@@ -1391,7 +1510,7 @@ EXCEPTION WHEN ERROR THEN
   CALL raw.insert_monitoring(
     execution_timestamp,
     'FactFinancialXBRL',
-    'Transacial validation error',
+    check_name,
     invalid_rows,
     @@error.message
   );
@@ -1399,15 +1518,12 @@ EXCEPTION WHEN ERROR THEN
   RAISE;
   
 
-
 END;
 
 END;
 
 
-
-
-TRUNCATE TABLE raw.FactFinancialXBRL
+#TRUNCATE TABLE raw.FactFinancialXBRL
 
 CALL raw.insert_FactFinancialXBRL(
   'gs://project-dev-storage/silver/company_facts/2026-12-16'
@@ -1439,6 +1555,11 @@ source_link STRING
 BEGIN
 
 DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+DECLARE invalid_rows INT64;
+DECLARE check_name STRING;
+
+
 
 CREATE OR REPLACE EXTERNAL TABLE raw.ext_alpha_vantage
 WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
@@ -1468,50 +1589,158 @@ LEFT JOIN raw.dimDate d ON av.date = d.DataDate
 ;
 
 
-MERGE INTO raw.FactDailyStockPrice tgt USING temp_FactDailyStockPrice src
-ON tgt.record_hash = src.record_hash
+SET check_name = 'merge';
+SET invalid_rows = NULL;
 
-WHEN MATCHED AND (
-tgt.open_price IS DISTINCT FROM src.open_price OR
-tgt.high_price IS DISTINCT FROM src.high_price OR 
-tgt.low_price IS DISTINCT FROM src.low_price OR
-tgt.close_price IS DISTINCT FROM src.close_price OR 
-tgt.volume IS DISTINCT FROM src.volume 
-)
+BEGIN
+BEGIN TRANSACTION;
 
-THEN UPDATE SET
-open_price = src.open_price,
-high_price = src.high_price,
-low_price = src.low_price,
-close_price = src.close_price,
-volume = src.volume
+  MERGE INTO raw.FactDailyStockPrice tgt USING temp_FactDailyStockPrice src
+  ON tgt.record_hash = src.record_hash
 
-WHEN NOT MATCHED THEN INSERT (
-  DWHIdCompany,
-  DWHIdTicker,
-  DWHIdTradingDate,
-  open_price,
-  high_price,
-  low_price,
-  close_price,
-  volume,
-  record_hash
-)
+  WHEN MATCHED AND (
+  tgt.open_price IS DISTINCT FROM src.open_price OR
+  tgt.high_price IS DISTINCT FROM src.high_price OR 
+  tgt.low_price IS DISTINCT FROM src.low_price OR
+  tgt.close_price IS DISTINCT FROM src.close_price OR 
+  tgt.volume IS DISTINCT FROM src.volume 
+  )
 
-VALUES (
-  src.DWHIdCompany,
-  src.DWHIdTicker,
-  src.DWHIdTradingDate,
-  src.open_price,
-  src.high_price,
-  src.low_price,
-  src.close_price,
-  src.volume,
-  src.record_hash
+  THEN UPDATE SET
+  open_price = src.open_price,
+  high_price = src.high_price,
+  low_price = src.low_price,
+  close_price = src.close_price,
+  volume = src.volume
+
+  WHEN NOT MATCHED THEN INSERT (
+    DWHIdCompany,
+    DWHIdTicker,
+    DWHIdTradingDate,
+    open_price,
+    high_price,
+    low_price,
+    close_price,
+    volume,
+    record_hash
+  )
+
+  VALUES (
+    src.DWHIdCompany,
+    src.DWHIdTicker,
+    src.DWHIdTradingDate,
+    src.open_price,
+    src.high_price,
+    src.low_price,
+    src.close_price,
+    src.volume,
+    src.record_hash
+    
+  );
   
+  # POST-MERGE 1 COMPLETENESS AND QUALITY
+
+SET check_name = 'post_merge_value_integrity';
+
+SET invalid_rows = (
+    SELECT COUNT(*)
+    FROM temp_FactDailyStockPrice src
+    LEFT JOIN raw.FactDailyStockPrice tgt
+        ON src.record_hash = tgt.record_hash
+    WHERE tgt.record_hash IS NULL
+       OR tgt.open_price IS DISTINCT FROM src.open_price
+       OR tgt.high_price IS DISTINCT FROM src.high_price
+       OR tgt.low_price IS DISTINCT FROM src.low_price
+       OR tgt.close_price IS DISTINCT FROM src.close_price
+       OR tgt.volume IS DISTINCT FROM src.volume
 );
+
+CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactDailyStockPrice',
+    check_name,
+    invalid_rows,
+    'Missing records or incorrect values'
+);
+
+ASSERT invalid_rows = 0
+AS 'Missing records or incorrect values';
+
+
+# POST-MERGE 2 DUPLICATES IN RECORD_HASH
+
+SET check_name = 'post_merge_duplicate_hash';
+
+SET invalid_rows = (
+    SELECT COUNT(*) - COUNT(DISTINCT record_hash)
+    FROM raw.FactDailyStockPrice
+);
+
+CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactDailyStockPrice',
+    check_name,
+    invalid_rows,
+    'Duplicate or NULL record_hash'
+);
+
+ASSERT invalid_rows = 0
+AS 'Duplicate or NULL record_hash';
+
+
+# POST-MERGE 3 LACK OF REQUIRED FIELDS
+
+SET check_name = 'post_merge_null_validation';
+
+SET invalid_rows = (
+    SELECT COUNT(*)
+    FROM raw.FactDailyStockPrice tgt
+    LEFT JOIN temp_FactDailyStockPrice src
+        ON tgt.record_hash = src.record_hash
+    WHERE src.record_hash IS NOT NULL
+      AND (
+          tgt.DWHIdCompany IS NULL
+          OR tgt.DWHIdTicker IS NULL
+          OR tgt.DWHIdTradingDate IS NULL
+          OR tgt.open_price IS NULL
+          OR tgt.high_price IS NULL
+          OR tgt.low_price IS NULL
+          OR tgt.close_price IS NULL
+          OR tgt.volume IS NULL
+      )
+);
+
+CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactDailyStockPrice',
+    check_name,
+    invalid_rows,
+    'Missing required values'
+);
+
+ASSERT invalid_rows = 0
+AS 'Missing required values';
   
+COMMIT TRANSACTION;
+
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+
+  CALL raw.insert_monitoring(
+        execution_timestamp,
+        'FactDailyStockPrice',
+        check_name,
+        invalid_rows,
+        @@error.message
+    );
+
+    RAISE;
+  
+
+END   
 END;  
+
+
 
 
 #FACT3 FactSECFiling
@@ -1529,11 +1758,19 @@ CREATE TABLE raw.FactSecFiling(
 );
 
 
+
 CREATE OR REPLACE PROCEDURE raw.insert_FactSecFiling(
   source_link STRING
 )
-BEGIN 
+BEGIN
+
 DECLARE source_uris ARRAY<STRING> DEFAULT [source_link];
+DECLARE execution_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+DECLARE invalid_rows INT64;
+DECLARE check_name STRING;
+
+
+# EXTERNAL TABLE
 
 CREATE OR REPLACE EXTERNAL TABLE raw.ext_company_forms
 WITH CONNECTION `gcp-pde-498614.europe-central2.delta_gcs_conn`
@@ -1543,38 +1780,64 @@ OPTIONS(
 );
 
 
-CREATE OR REPLACE TEMPORARY TABLE temp_forms AS 
-SELECT DISTINCT 
-c.DWHIdCompany, 
-f.DWHIdFiling,
-d_filing.DWHIdDate DWHIdFilingDate,
-d_report.DWHIdDate DWHIdReportDate,
-1 FilingCount,
-TO_HEX(SHA256(TO_JSON_STRING(STRUCT(cf.cik, cf.accessionNumber
-)))) record_hash
+# TEMPORARY TABLE
+
+CREATE OR REPLACE TEMPORARY TABLE temp_forms AS
+SELECT DISTINCT
+  c.DWHIdCompany,
+  f.DWHIdFiling,
+  d_filing.DWHIdDate AS DWHIdFilingDate,
+  d_report.DWHIdDate AS DWHIdReportDate,
+  1 AS FilingCount,
+  TO_HEX(SHA256(TO_JSON_STRING(STRUCT(
+    cf.cik,
+    cf.accessionNumber
+  )))) AS record_hash
+
 FROM raw.ext_company_forms cf
-INNER JOIN raw.dimCompany c ON CAST(cf.cik AS INT64) = c.cik AND c.is_current = True
-INNER JOIN raw.dimFiling f ON CAST(cf.cik AS INT64) = f.cik AND cf.accessionNumber = f.accession_number
-LEFT JOIN raw.dimDate d_filing ON CAST(cf.filingDate AS DATE) = d_filing.DataDate
-LEFT JOIN raw.dimDate d_report ON SAFE_CAST(cf.reportDate AS DATE) = d_report.DataDate
-;
+
+INNER JOIN raw.dimCompany c
+  ON CAST(cf.cik AS INT64) = c.cik
+  AND c.is_current = TRUE
+
+INNER JOIN raw.dimFiling f
+  ON CAST(cf.cik AS INT64) = f.cik
+  AND cf.accessionNumber = f.accession_number
+  AND f.is_current = TRUE
+
+LEFT JOIN raw.dimDate d_filing
+  ON CAST(cf.filingDate AS DATE) = d_filing.DataDate
+
+LEFT JOIN raw.dimDate d_report
+  ON SAFE_CAST(cf.reportDate AS DATE) = d_report.DataDate;
+
+
+SET check_name = 'merge';
+SET invalid_rows = NULL;
+
+
+# TRANSACTION
+
+BEGIN
+BEGIN TRANSACTION;
 
 
 MERGE INTO raw.FactSecFiling tgt
-USING temp_forms src ON 
-tgt.record_hash = src.record_hash
+USING temp_forms src
+ON tgt.record_hash = src.record_hash
 
 WHEN MATCHED AND (
-  tgt.DWHIdFiling IS DISTINCT FROM src.DWHIdFiling OR 
-  tgt.DWHIdReportDate IS DISTINCT FROM src.DWHIdReportDate
+  tgt.DWHIdFilingDate IS DISTINCT FROM src.DWHIdFilingDate
+  OR tgt.DWHIdReportDate IS DISTINCT FROM src.DWHIdReportDate
+  OR tgt.FilingCount IS DISTINCT FROM src.FilingCount
 )
+THEN UPDATE SET
+  DWHIdFilingDate = src.DWHIdFilingDate,
+  DWHIdReportDate = src.DWHIdReportDate,
+  FilingCount = src.FilingCount
 
-THEN UPDATE SET 
-  DWHIdFiling = src.DWHIdFiling,
-  DWHIdReportDate = src.DWHIdReportDate
-
-
-WHEN NOT MATCHED THEN INSERT(
+WHEN NOT MATCHED THEN
+INSERT (
   DWHIdCompany,
   DWHIdFiling,
   DWHIdFilingDate,
@@ -1582,8 +1845,6 @@ WHEN NOT MATCHED THEN INSERT(
   FilingCount,
   record_hash
 )
-
-
 VALUES (
   src.DWHIdCompany,
   src.DWHIdFiling,
@@ -1594,7 +1855,104 @@ VALUES (
 );
 
 
+# POST-MERGE 1 COMPLETENESS AND QUALITY
+
+SET check_name = 'post_merge_value_integrity';
+
+SET invalid_rows = (
+  SELECT COUNT(*)
+  FROM temp_forms src
+  LEFT JOIN raw.FactSecFiling tgt
+    ON src.record_hash = tgt.record_hash
+  WHERE tgt.record_hash IS NULL
+    OR tgt.DWHIdFilingDate IS DISTINCT FROM src.DWHIdFilingDate
+    OR tgt.DWHIdReportDate IS DISTINCT FROM src.DWHIdReportDate
+    OR tgt.FilingCount IS DISTINCT FROM src.FilingCount
+);
+
+CALL raw.insert_monitoring(
+  execution_timestamp,
+  'FactSecFiling',
+  check_name,
+  invalid_rows,
+  'Missing records or incorrect filing values'
+);
+
+ASSERT invalid_rows = 0
+AS 'Missing records or incorrect filing values';
+
+
+# POST-MERGE 2 DUPLICATES IN RECORD_HASH
+
+SET check_name = 'post_merge_duplicate_hash';
+
+SET invalid_rows = (
+  SELECT COUNT(*) - COUNT(DISTINCT record_hash)
+  FROM raw.FactSecFiling
+);
+
+CALL raw.insert_monitoring(
+  execution_timestamp,
+  'FactSecFiling',
+  check_name,
+  invalid_rows,
+  'Duplicate or NULL record_hash'
+);
+
+ASSERT invalid_rows = 0
+AS 'Duplicate or NULL record_hash';
+
+
+# POST-MERGE 3 LACK OF REQUIRED FIELDS
+
+SET check_name = 'post_merge_null_validation';
+
+SET invalid_rows = (
+  SELECT COUNT(*)
+  FROM raw.FactSecFiling tgt
+  LEFT JOIN temp_forms src
+    ON tgt.record_hash = src.record_hash
+  WHERE src.record_hash IS NOT NULL
+    AND (
+      tgt.DWHIdCompany IS NULL
+      OR tgt.DWHIdFiling IS NULL
+      OR tgt.DWHIdFilingDate IS NULL
+      OR tgt.FilingCount IS NULL
+    )
+);
+
+CALL raw.insert_monitoring(
+  execution_timestamp,
+  'FactSecFiling',
+  check_name,
+  invalid_rows,
+  'Missing required values'
+);
+
+ASSERT invalid_rows = 0
+AS 'Missing required values';
+
+
+COMMIT TRANSACTION;
+
+EXCEPTION WHEN ERROR THEN
+
+  ROLLBACK TRANSACTION;
+
+  CALL raw.insert_monitoring(
+    execution_timestamp,
+    'FactSecFiling',
+    check_name,
+    invalid_rows,
+    @@error.message
+  );
+
+  RAISE;
+
 END;
+
+END;
+
 
 
 
